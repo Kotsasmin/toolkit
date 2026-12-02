@@ -603,8 +603,8 @@ summary() {
     echo -e "${DIM}$(printf '━%.0s' $(seq 1 56))${NC}"
     echo -e "  ${GREEN}✓ $N_SCRIPT set by toolkit${NC}   ${CYAN}✓ $N_GOOD already good${NC}   ${RED}✗ $N_FIX can be improved${NC}"
     if ((N_FIX > 0)); then
-        echo -e "  ${BOLD}Fix the ✗ items with:${NC} toolkit optimize supertune ${DIM}(or Optimization → Full Supertune)${NC}"
-        echo -e "  ${DIM}See exactly what would change first: toolkit optimize supertune --dry-run${NC}"
+        echo -e "  ${BOLD}Fix the ✗ items with:${NC} toolkit optimize autosupertune ${DIM}(or Optimization → 1 Auto Supertune, 2 Supertune to pick each tweak)${NC}"
+        echo -e "  ${DIM}See exactly what would change first: toolkit optimize autosupertune --dry-run${NC}"
     else
         echo -e "  ${GREEN}${BOLD}Everything the toolkit can tune is already tuned.${NC}"
     fi

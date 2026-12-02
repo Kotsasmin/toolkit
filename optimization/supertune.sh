@@ -7,7 +7,7 @@
 # Settings you already made in your own /etc/sysctl.d files are never overridden.
 # On a Raspberry Pi it never touches config.txt, cmdline.txt, firmware, overclock or voltage.
 
-VERSION="2.0.0"
+VERSION="2.2.0"
 
 log() { echo "[+] $*"; }
 warn() { echo "[!] $*"; }
@@ -17,16 +17,24 @@ usage() {
     cat <<'EOF'
 Usage: supertune.sh [options]
 
-  (no options)        apply everything that fits this machine
+  (no options)        on a terminal: asks what this machine is and which tweaks to apply
+                      without a terminal (scripts, cron): same as --auto
+  --auto, -a          apply everything that fits this machine without asking (autosupertune.sh)
+  --interactive, -i   always ask, even with --dry-run
   --dry-run, -n       show what would change without changing anything (no root needed)
   --status, -s        show the detected profile and the current tuning state
   --report            machine-readable state of every tweak (used by status.sh, changes nothing)
   --undo, -r          restore the saved original values and remove supertune's files
   --profile NAME      force a profile: desktop, laptop, server, vm, hypervisor, container, pi
+  --role NAME         what a server is for: general, hosting, gameserver
   --only LIST         run only these modules (comma separated)
   --skip LIST         run every module except these
 
+  --yes               confirm the opt-in amd module without being asked
+  --undo-amd          turn off only the AMD gaming mode
+
 Modules: memory disk cpu irq network limits system
+Opt-in module (never part of --auto): amd - AMD gaming/low-latency mode
 EOF
 }
 
@@ -36,7 +44,10 @@ STATE_FILE=$STATE_DIR/original.state
 NET_HOOK=$CONF_DIR/net-hook
 ZRAM_HELPER=$CONF_DIR/zram-setup
 ALL_MODULES="memory disk cpu irq network limits system"
+# Opt-in modules: only run when asked for by name (interactive answer or --only), never by --auto
+OPTIN_MODULES="amd"
 PROFILES="desktop laptop server vm hypervisor container pi"
+ROLES="general hosting gameserver"
 
 # Files written by older supertune/tcptune versions. They are removed on every run because
 # some of them hurt: a 1520-packet initcwnd, realtime priority for every user, bfq on VM disks.
@@ -69,8 +80,17 @@ RAMTUNE_FILES=(
 MODE=apply
 DRY_RUN=0
 FORCED_PROFILE=""
+FORCED_ROLE=""
+INTERACTIVE=""
+AMD_CONFIRMED=0
 ONLY=""
 SKIP=""
+
+# Parts of a module the interactive mode can turn off on their own
+WANT_ZRAM=1
+WANT_MEMTUNE=1
+WANT_BBR=1
+WANT_NETTUNE=1
 
 CHANGES=0
 SKIPPED=()
@@ -200,7 +220,7 @@ set_sysfs() {
         [[ -n $label ]] && did "$label: $cur -> $val"
         return 0
     fi
-    state_save sysfs "$path" "$cur"
+    state_save "${STATE_KIND:-sysfs}" "$path" "$cur"
     if echo "$val" >"$path" 2>/dev/null; then
         CHANGED=1
         [[ -n $label ]] && did "$label: $cur -> $val"
@@ -562,6 +582,16 @@ detect() {
     pi) if has_gui; then DESKTOPISH=1; else SERVERISH=1; fi ;;
     *) SERVERISH=1 ;;
     esac
+    # What a server is used for. Hosting and game servers get conntrack sized for Docker/panel
+    # NAT; game servers also get bigger default UDP buffers.
+    if ((HAS_WINGS)); then
+        ROLE=gameserver
+    elif ((HAS_DOCKER)); then
+        ROLE=hosting
+    else
+        ROLE=general
+    fi
+    [[ -n $FORCED_ROLE ]] && ROLE=$FORCED_ROLE
     # zstd is too slow for the single-core Pi 1 / Zero, lz4 keeps them responsive
     ZRAM_ALGOS="zstd lz4 lzo-rle lzo"
     [[ $PROFILE == pi ]] && ((CPUS < 4)) && ZRAM_ALGOS="lz4 lzo-rle zstd lzo"
@@ -808,7 +838,11 @@ mod_memory() {
     kernel_ge 5 8 || swp_zram=100
 
     # Hypervisors keep VM memory out of compressed swap
-    if [[ $PROFILE == hypervisor ]]; then
+    if ((!WANT_ZRAM)); then
+        info "zram: skipped (your choice)"
+        ZRAM_OK=0
+        zram_swap_active && ZRAM_OK=1
+    elif [[ $PROFILE == hypervisor ]]; then
         info "hypervisor: zram not set up, VM memory stays out of swap"
     else
         setup_zram "$swp_disk"
@@ -820,6 +854,11 @@ mod_memory() {
     else
         set_sysctl vm.swappiness "$swp_disk"
         set_sysctl vm.page-cluster 3
+    fi
+    if ((!WANT_MEMTUNE)); then
+        info "other memory tuning: skipped (your choice)"
+        flush_sysctl memory
+        return
     fi
     set_sysctl vm.vfs_cache_pressure 50
     set_sysctl vm.watermark_boost_factor 0
@@ -1311,14 +1350,25 @@ mod_network() {
     section "Network"
     local max mods="" ct hash cur
 
-    if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null ||
+    if ((!WANT_BBR)); then
+        info "BBR and fq: skipped (your choice)"
+    elif grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null ||
         { load_module tcp_bbr && { ((DRY_RUN)) || grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; }; }; then
         set_sysctl net.ipv4.tcp_congestion_control bbr && mods+="tcp_bbr"$'\n'
     else
         skip "BBR congestion control: not available in this kernel"
     fi
-    if load_module sch_fq; then
+    if ((WANT_BBR)) && load_module sch_fq; then
         set_sysctl net.core.default_qdisc fq && mods+="sch_fq"$'\n'
+    fi
+    if ((!WANT_NETTUNE)); then
+        info "network buffers and TCP tuning: skipped (your choice)"
+        ((WANT_BBR)) && [[ $PROFILE != container ]] && refresh_qdiscs
+        if [[ -n $mods ]]; then
+            write_file /etc/modules-load.d/99-supertune-network.conf "${mods%$'\n'}"
+        fi
+        flush_sysctl network
+        return
     fi
 
     if ((RAM_KB < 2 * 1048576)); then
@@ -1355,7 +1405,7 @@ mod_network() {
         set_sysctl net.ipv4.udp_rmem_min 8192 raise
         set_sysctl net.ipv4.udp_wmem_min 8192 raise
         # Bigger default socket buffers help UDP game servers
-        if ((RAM_KB >= 4 * 1048576)); then
+        if ((RAM_KB >= 4 * 1048576)) || { [[ $ROLE == gameserver ]] && ((RAM_KB >= 2 * 1048576)); }; then
             set_sysctl net.core.rmem_default 1048576 raise
             set_sysctl net.core.wmem_default 1048576 raise
         fi
@@ -1366,7 +1416,7 @@ mod_network() {
     fi
 
     # Docker/Wings NAT every connection through conntrack; a full table drops packets
-    if ((SERVERISH)) && [[ $PROFILE != container ]] && { [[ -d /sys/module/nf_conntrack ]] || ((HAS_DOCKER || HAS_WINGS)); }; then
+    if ((SERVERISH)) && [[ $PROFILE != container ]] && { [[ -d /sys/module/nf_conntrack ]] || ((HAS_DOCKER || HAS_WINGS)) || [[ $ROLE != general ]]; }; then
         if load_module nf_conntrack; then
             ct=$((RAM_GB * 65536))
             if [[ $PROFILE == pi ]]; then
@@ -1415,7 +1465,7 @@ options nf_conntrack hashsize=$hash"
     else
         skip "route tuning: 'ip' command not found"
     fi
-    [[ $PROFILE != container ]] && refresh_qdiscs
+    ((WANT_BBR)) && [[ $PROFILE != container ]] && refresh_qdiscs
 
     if [[ -n $mods ]]; then
         write_file /etc/modules-load.d/99-supertune-network.conf "${mods%$'\n'}"
@@ -1536,8 +1586,166 @@ OOMScoreAdjust=-900"
 }
 
 ###############################################################################
+# AMD gaming mode (opt-in, never automatic): GPU clocks, CPU wake-up latency
+###############################################################################
+
+# Fills AMD_CPU_OK and AMD_GPUS and returns 0 when this machine can use AMD gaming mode.
+# Only bare-metal desktops, game servers and hosting nodes; never laptops, Pis, VMs or containers.
+# Servers only get the CPU part.
+amd_supported() {
+    local g
+    AMD_CPU_OK=0
+    AMD_GPUS=()
+    AMD_WHY=""
+    if ((!BAREMETAL)); then
+        AMD_WHY="not bare metal (the host controls the hardware)"
+        return 1
+    fi
+    if [[ $PROFILE == laptop || $PROFILE == pi ]] || is_laptop; then
+        AMD_WHY="laptops and Raspberry Pis would overheat or drain the battery"
+        return 1
+    fi
+    case $PROFILE:$ROLE in
+    desktop:* | *:gameserver | *:hosting) ;;
+    *)
+        AMD_WHY="only for desktops, game servers and hosting nodes"
+        return 1
+        ;;
+    esac
+    if [[ $CPU_VENDOR == AMD && -e /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq ]]; then
+        AMD_CPU_OK=1
+    fi
+    if [[ $PROFILE == desktop ]]; then
+        for g in /sys/class/drm/card[0-9]*/device; do
+            [[ $(cat "$g/vendor" 2>/dev/null) == 0x1002 && -e $g/power_dpm_force_performance_level ]] && AMD_GPUS+=("$g")
+        done
+    fi
+    if ((!AMD_CPU_OK && ${#AMD_GPUS[@]} == 0)); then
+        AMD_WHY="no AMD Ryzen/EPYC CPU frequency control or Radeon GPU found"
+        return 1
+    fi
+    return 0
+}
+
+# Refuses when the CPU or GPU already runs hot: more clocks on a hot chip is how things go wrong.
+amd_temps_ok() {
+    local h name t ok=0
+    for h in /sys/class/hwmon/hwmon*; do
+        name=$(cat "$h/name" 2>/dev/null)
+        t=$(cat "$h/temp1_input" 2>/dev/null) || continue
+        [[ $t =~ ^[0-9]+$ ]] || continue
+        if [[ $name == k10temp ]] && ((t > 80000)); then
+            problem "AMD gaming mode not applied: CPU is already at $((t / 1000))°C. Check the cooler first."
+            ok=1
+        elif [[ $name == amdgpu ]] && ((t > 85000)); then
+            problem "AMD gaming mode not applied: GPU is already at $((t / 1000))°C. Check the GPU fans first."
+            ok=1
+        fi
+    done
+    return $ok
+}
+
+amd_warning() {
+    echo "Keeps every CPU core awake and at full clock speed (no deep sleep), so it reacts instantly."
+    if ((${#AMD_GPUS[@]})); then
+        echo "Also locks the Radeon GPU at its highest clocks with the 3D fullscreen profile."
+    fi
+    echo "WARNING: much higher idle power draw, heat and fan noise. Deep sleep off can also lower"
+    echo "single-core boost a little. Only use it with good cooling. It lasts until reboot;"
+    echo "Undo Supertune turns it off right away."
+    [[ $ROLE == hosting || $ROLE == gameserver ]] && ((SERVERISH)) &&
+        echo "On a 24/7 server this costs electricity all day; the gain is lower, steadier tick latency."
+}
+
+mod_amd() {
+    section "AMD gaming mode"
+    ((REPORT)) && return
+    if ! amd_supported; then
+        info "not available here: $AMD_WHY"
+        return
+    fi
+    if ((!AMD_CONFIRMED)); then
+        if [[ -t 0 ]] && ((!DRY_RUN)); then
+            amd_warning | sed 's/^/    /'
+            printf '    Turn it on? [y/N] '
+            local a=""
+            IFS= read -rsn1 a || a=""
+            if [[ $a == [yY] ]]; then echo "yes"; else echo "no"; info "skipped"; return; fi
+        elif ((!DRY_RUN)); then
+            skip "AMD gaming mode: needs confirmation (answer it in Supertune, or pass --yes)"
+            return
+        fi
+    fi
+    amd_temps_ok || return
+
+    local STATE_KIND=amd g f cur want n=0 pdir gname
+    # GPU: highest DPM level and the 3D fullscreen power profile
+    for g in "${AMD_GPUS[@]}"; do
+        gname=${g%/device}
+        gname=${gname##*/}
+        set_sysfs "$g/power_dpm_force_performance_level" high "GPU $gname clocks"
+        f=$g/pp_power_profile_mode
+        if [[ -w $f || ($DRY_RUN == 1 && -e $f) ]]; then
+            cur=$(awk '/\*/{print $1; exit}' "$f" 2>/dev/null)
+            want=$(awk '/3D_FULL_SCREEN/{print $1; exit}' "$f" 2>/dev/null)
+            if [[ -n $want && $cur != "$want" ]]; then
+                if ((DRY_RUN)); then
+                    did "GPU $gname power profile: $cur -> 3D_FULL_SCREEN"
+                else
+                    state_save amd "$f" "${cur:-0}"
+                    echo "$want" >"$f" 2>/dev/null && did "GPU $gname power profile: $cur -> 3D_FULL_SCREEN"
+                fi
+            fi
+        fi
+    done
+
+    if ((AMD_CPU_OK)); then
+        set_sysfs /sys/devices/system/cpu/cpufreq/boost 1 "CPU boost"
+        # EPP only exists with amd-pstate in active mode
+        n=0
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+            [[ -e $f ]] || continue
+            grep -qw performance "${f%/*}/energy_performance_available_preferences" 2>/dev/null || continue
+            set_sysfs "$f" performance && ((CHANGED)) && n=$((n + 1))
+        done
+        ((n)) && did "CPU energy preference -> performance ($n cores)"
+        n=0
+        for pdir in /sys/devices/system/cpu/cpu*/cpufreq; do
+            [[ -r $pdir/cpuinfo_max_freq && -e $pdir/scaling_min_freq ]] || continue
+            set_sysfs "$pdir/scaling_min_freq" "$(cat "$pdir/cpuinfo_max_freq")" && ((CHANGED)) && n=$((n + 1))
+        done
+        ((n)) && did "CPU minimum clock -> maximum ($n cores)"
+        # Deep C-states (C2 and deeper) off; POLL and C1 stay, so the CPU can still idle
+        n=0
+        for f in /sys/devices/system/cpu/cpu*/cpuidle/state[2-9]/disable; do
+            set_sysfs "$f" 1 && ((CHANGED)) && n=$((n + 1))
+        done
+        ((n)) && did "deep CPU sleep states (C2+) off ($n)"
+    fi
+    [[ -e /proc/sys/kernel/sched_bore ]] && set_sysfs /proc/sys/kernel/sched_bore 1 "BORE scheduler"
+    ((DRY_RUN)) || note "AMD gaming mode is on until reboot. Undo Supertune (or supertune.sh --undo-amd) turns it off now."
+}
+
+###############################################################################
 # Undo
 ###############################################################################
+
+# Only the AMD gaming mode entries, everything else supertune did stays
+do_undo_amd() {
+    local kind key val
+    section "Turning off AMD gaming mode"
+    if ! grep -q '^amd|' "$STATE_FILE" 2>/dev/null; then
+        info "AMD gaming mode is not on"
+        return
+    fi
+    while IFS='|' read -r kind key val; do
+        [[ $kind == amd ]] || continue
+        if ((DRY_RUN)); then did "$key -> $val"; else echo "$val" >"$key" 2>/dev/null && did "$key -> $val"; fi
+    done <"$STATE_FILE"
+    if ((!DRY_RUN)); then
+        grep -v '^amd|' "$STATE_FILE" >"$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+    fi
+}
 
 do_undo() {
     section "Restoring original settings"
@@ -1550,7 +1758,7 @@ do_undo() {
                 [[ $key == vm.dirty_* && $val == 0 ]] && continue
                 if ((DRY_RUN)); then did "$key -> $val"; else echo "$val" >"/proc/sys/${key//.//}" 2>/dev/null && did "$key -> $val"; fi
                 ;;
-            sysfs)
+            sysfs | amd)
                 if ((DRY_RUN)); then did "$key -> $val"; else echo "$val" >"$key" 2>/dev/null && did "$key -> $val"; fi
                 ;;
             svc)
@@ -1686,6 +1894,273 @@ show_status() {
 }
 
 ###############################################################################
+# Interactive mode: what the machine is, then one question per kind of tweak
+###############################################################################
+
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+    C_B=$'\033[1m' C_D=$'\033[2m' C_G=$'\033[0;32m' C_Y=$'\033[1;33m' C_C=$'\033[0;36m' C_N=$'\033[0m'
+else
+    C_B="" C_D="" C_G="" C_Y="" C_C="" C_N=""
+fi
+
+role_label() {
+    case $1 in
+    hosting) echo "hosting node (websites, Docker, panels)" ;;
+    gameserver) echo "game server (Minecraft, Pterodactyl Wings, UDP games)" ;;
+    *) echo "general server" ;;
+    esac
+}
+
+# ask_key VAR: one keypress, no Enter needed. Enter gives an empty answer.
+ask_key() {
+    local _ak=""
+    IFS= read -rsn1 _ak || return 1
+    if [[ $_ak == $'\e' ]]; then
+        read -rsn5 -t 0.05 _ || true
+        _ak=""
+    fi
+    printf -v "$1" '%s' "$_ak"
+}
+
+# ask_yes "Title" "what it does": Y/n, Enter means yes. Returns 0 for yes.
+ask_yes() {
+    local k
+    echo
+    printf '  %s%s%s\n' "$C_B" "$1" "$C_N"
+    printf '  %s%s%s\n' "$C_D" "$2" "$C_N"
+    while true; do
+        printf '  Apply? %s[Y/n]%s ' "$C_G" "$C_N"
+        ask_key k || { echo; return 1; }
+        case $k in
+        "" | y | Y) echo "yes"; return 0 ;;
+        n | N) echo "no"; return 1 ;;
+        q | Q) echo "quit"; exit 0 ;;
+        esac
+        echo
+    done
+}
+
+# ask_risky "Title" "warning lines": y/N, Enter means NO. Returns 0 only for y.
+ask_risky() {
+    local k line
+    echo
+    printf '  %s%s%s %s(opt-in)%s\n' "$C_B" "$1" "$C_N" "$C_Y" "$C_N"
+    while IFS= read -r line; do
+        if [[ $line == WARNING* ]]; then printf '  %s%s%s\n' "$C_Y" "$line" "$C_N"; else printf '  %s%s%s\n' "$C_D" "$line" "$C_N"; fi
+    done <<<"$2"
+    while true; do
+        printf '  Apply? %s[y/N]%s ' "$C_Y" "$C_N"
+        ask_key k || { echo; return 1; }
+        case $k in
+        y | Y) echo "yes"; return 0 ;;
+        "" | n | N) echo "no"; return 1 ;;
+        q | Q) echo "quit"; exit 0 ;;
+        esac
+        echo
+    done
+}
+
+# Which entry of the "what is this machine" list matches the detection
+detected_choice() {
+    case $PROFILE in
+    desktop) echo 1 ;;
+    laptop) echo 2 ;;
+    pi) echo 6 ;;
+    *)
+        case $ROLE in
+        hosting) echo 4 ;;
+        gameserver) echo 5 ;;
+        *) echo 3 ;;
+        esac
+        ;;
+    esac
+}
+
+choice_label() {
+    case $1 in
+    1) echo "Desktop / gaming PC" ;;
+    2) echo "Laptop" ;;
+    3) echo "Server (general)" ;;
+    4) echo "Hosting node (websites, Docker, panels)" ;;
+    5) echo "Game server (Minecraft, Pterodactyl Wings, UDP games)" ;;
+    6) echo "Raspberry Pi" ;;
+    esac
+}
+
+# Sets PROFILE/ROLE from the machine-type answer. VMs, Proxmox hosts and containers keep
+# their profile (that is what the machine really is); only the role changes there.
+apply_choice() {
+    local c=$1 base=$PROFILE
+    case $c in
+    1 | 2 | 6)
+        if [[ $base == container ]]; then
+            note "Running in a container: kept the container profile, the host owns most settings."
+        else
+            case $c in
+            1) PROFILE=desktop ;;
+            2) PROFILE=laptop ;;
+            6) PROFILE=pi ;;
+            esac
+        fi
+        ;;
+    3 | 4 | 5)
+        case $base in
+        vm | hypervisor | container) ;;
+        *) PROFILE=server ;;
+        esac
+        case $c in
+        3) ROLE=general ;;
+        4) ROLE=hosting ;;
+        5) ROLE=gameserver ;;
+        esac
+        ;;
+    esac
+    [[ $PROFILE != "$base" ]] && PROFILE_REASON="chosen by you"
+    SERVERISH=0
+    DESKTOPISH=0
+    case $PROFILE in
+    desktop | laptop) DESKTOPISH=1 ;;
+    pi) if has_gui; then DESKTOPISH=1; else SERVERISH=1; fi ;;
+    *) SERVERISH=1 ;;
+    esac
+    ZRAM_ALGOS="zstd lz4 lzo-rle lzo"
+    [[ $PROFILE == pi ]] && ((CPUS < 4)) && ZRAM_ALGOS="lz4 lzo-rle zstd lzo"
+}
+
+ask_setup() {
+    local det k c chosen=() m sum
+    det=$(detected_choice)
+    clear 2>/dev/null || true
+    printf '%sSupertune %s%s - choose what to tune\n\n' "$C_C$C_B" "$VERSION" "$C_N"
+    printf '  %sMachine:%s  %s\n' "$C_B" "$C_N" "$(describe)"
+    printf '  %sDetected:%s %s %s(%s)%s\n' "$C_B" "$C_N" "$(choice_label "$det")" "$C_D" "$PROFILE_REASON" "$C_N"
+    [[ $PROFILE == vm || $PROFILE == hypervisor || $PROFILE == container ]] &&
+        printf '  %sRuns as:%s  %s\n' "$C_B" "$C_N" "$PROFILE"
+    echo
+    printf '%sWhat is this machine?%s\n' "$C_Y$C_B" "$C_N"
+    for c in 1 2 3 4 5 6; do
+        if [[ $c == "$det" ]]; then
+            printf '  %s%s)%s %s %s(detected)%s\n' "$C_G" "$c" "$C_N" "$(choice_label "$c")" "$C_G" "$C_N"
+        else
+            printf '  %s%s)%s %s\n' "$C_G" "$c" "$C_N" "$(choice_label "$c")"
+        fi
+    done
+    printf '  %s0)%s Cancel\n' "$C_C" "$C_N"
+    while true; do
+        printf '\nPress 1-6, or Enter to keep the detected one: '
+        ask_key k || { echo; return 1; }
+        [[ -z $k ]] && k=$det
+        case $k in
+        [1-6]) echo "$(choice_label "$k")"; break ;;
+        0 | q | Q) echo "cancel"; return 1 ;;
+        esac
+    done
+    apply_choice "$k"
+    if [[ $k == 6 ]] && ((!IS_PI)); then
+        printf '  %sThis is not detected as a Raspberry Pi; the gentler Pi settings are used anyway.%s\n' "$C_Y" "$C_N"
+    fi
+
+    echo
+    printf '%sFor each tweak press Enter or y to apply it, n to skip it, q to quit.%s\n' "$C_Y$C_B" "$C_N"
+    if [[ $PROFILE == container ]]; then
+        printf '  %sContainer: memory, disks, CPU and interrupts belong to the host, so only network, limits and system are offered.%s\n' "$C_D" "$C_N"
+    fi
+
+    WANT_ZRAM=0 WANT_MEMTUNE=0 WANT_BBR=0 WANT_NETTUNE=0
+    if [[ $PROFILE != container ]]; then
+        if [[ $PROFILE == hypervisor ]]; then
+            :
+        elif ask_yes "Compressed RAM swap (zram)" \
+            "Swaps to compressed memory instead of the disk: roughly 2-3x more usable RAM, no SSD/SD card wear."; then
+            WANT_ZRAM=1
+        fi
+        if ask_yes "Memory tuning" \
+            "Smaller write bursts (no freezes while saving big files), keeps apps in RAM longer, MGLRU, hugepages only for apps that ask."; then
+            WANT_MEMTUNE=1
+        fi
+        ((WANT_ZRAM || WANT_MEMTUNE)) && chosen+=(memory)
+        ask_yes "Disk I/O schedulers" \
+            "Picks the best scheduler per disk: none for NVMe, mq-deadline for SSD/SD, bfq or mq-deadline for HDD." && chosen+=(disk)
+        if [[ ! -e /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
+            :
+        elif [[ $PROFILE == laptop ]]; then
+            printf '\n  %sCPU: left to the system on a laptop (battery and heat).%s\n' "$C_D" "$C_N"
+        else
+            m="Runs the CPU at full speed instead of ramping up: lower latency, a bit more power and heat."
+            [[ $PROFILE == pi ]] && m+=" On a Pi only if it never had under-voltage or throttling; clocks and voltage are never changed."
+            ask_yes "CPU performance governor" "$m" && chosen+=(cpu)
+        fi
+        if ((CPUS >= 2)) && unit_exists irqbalance.service; then
+            ask_yes "Interrupt balancing (irqbalance)" \
+                "Spreads network/disk interrupts over all CPU cores so one core doesn't get choked." && chosen+=(irq)
+        fi
+    fi
+    if ask_yes "BBR congestion control + fq" \
+        "Google's TCP algorithm: faster downloads/uploads on busy or lossy links and less lag (bufferbloat)."; then
+        WANT_BBR=1
+    fi
+    case $PROFILE:$ROLE in
+    desktop:* | laptop:*) m="Bigger socket buffers, TCP Fast Open, quicker dead-connection detection, faster ACKs." ;;
+    *:gameserver) m="Bigger UDP/TCP buffers for players, big connection backlogs, conntrack sized for Docker/Wings, faster ACKs, packet steering." ;;
+    *:hosting) m="Big connection backlogs for web traffic, conntrack sized for Docker/panels, bigger buffers, faster ACKs, packet steering." ;;
+    *) m="Bigger buffers, big connection backlogs, TCP Fast Open, quicker dead-connection detection, faster ACKs." ;;
+    esac
+    ask_yes "Network buffers and TCP tuning" "$m" && WANT_NETTUNE=1
+    ((WANT_BBR || WANT_NETTUNE)) && chosen+=(network)
+    ask_yes "Open-file limits" \
+        "Raises the open-files limit to 1M. Game servers, Docker, Steam/Proton and browsers hit the default 1024." && chosen+=(limits)
+    if ((SERVERISH)); then
+        m="More file watchers, auto-reboot 10s after a kernel crash, journal size cap, SSH protected when memory runs out, weekly SSD TRIM."
+    else
+        m="More file watchers (IDEs, sync apps), high memory-map count for games, desktop scheduler tweaks, weekly SSD TRIM."
+    fi
+    ask_yes "System settings" "$m" && chosen+=(system)
+    if amd_supported; then
+        if ask_risky "AMD gaming / low-latency mode" "$(amd_warning)"; then
+            AMD_CONFIRMED=1
+            chosen+=(amd)
+        fi
+    fi
+
+    if ((${#chosen[@]} == 0)); then
+        echo
+        log "Nothing selected, nothing changed."
+        return 1
+    fi
+    ONLY=$(IFS=,; echo "${chosen[*]}")
+    sum="${chosen[*]}"
+    ((WANT_ZRAM)) || sum=${sum/memory/memory (no zram)}
+    ((WANT_MEMTUNE)) || sum=${sum/memory/memory (zram only)}
+    ((WANT_BBR)) || sum=${sum/network/network (no BBR)}
+    ((WANT_NETTUNE)) || sum=${sum/network/network (BBR only)}
+    sum=${sum/amd/AMD gaming mode}
+
+    echo
+    if ((SERVERISH)); then
+        printf '%sReady:%s %s profile, %s\n' "$C_Y$C_B" "$C_N" "$PROFILE" "$(role_label "$ROLE")"
+    else
+        printf '%sReady:%s %s profile\n' "$C_Y$C_B" "$C_N" "$PROFILE"
+    fi
+    printf '  %s%s%s\n' "$C_D" "$sum" "$C_N"
+    while true; do
+        printf '\n  %sEnter/y%s apply   %sp%s preview first (changes nothing)   %sn%s cancel: ' "$C_G" "$C_N" "$C_G" "$C_N" "$C_G" "$C_N"
+        ask_key k || { echo; return 1; }
+        case $k in
+        "" | y | Y) echo "apply"; return 0 ;;
+        n | N | q | Q) echo "cancel"; return 1 ;;
+        p | P)
+            echo "preview"
+            (
+                DRY_RUN=1
+                for m in "${chosen[@]}"; do "mod_$m"; done
+                summary
+            )
+            ;;
+        esac
+    done
+}
+
+###############################################################################
 # Main
 ###############################################################################
 
@@ -1748,6 +2223,15 @@ main() {
             shift
             ;;
         --profile=*) FORCED_PROFILE=${1#*=} ;;
+        --role)
+            FORCED_ROLE=${2:-}
+            shift
+            ;;
+        --role=*) FORCED_ROLE=${1#*=} ;;
+        --auto | -a) INTERACTIVE=0 ;;
+        --yes | -y) AMD_CONFIRMED=1 ;;
+        --undo-amd) MODE=undo_amd ;;
+        --interactive | -i) INTERACTIVE=1 ;;
         --only)
             ONLY=${2:-}
             shift
@@ -1771,9 +2255,13 @@ main() {
         err "Unknown profile '$FORCED_PROFILE'. Choose one of: $PROFILES"
         exit 1
     fi
+    if [[ -n $FORCED_ROLE && " $ROLES " != *" $FORCED_ROLE "* ]]; then
+        err "Unknown role '$FORCED_ROLE'. Choose one of: $ROLES"
+        exit 1
+    fi
     for m in ${ONLY//,/ } ${SKIP//,/ }; do
-        if [[ " $ALL_MODULES " != *" $m "* ]]; then
-            err "Unknown module '$m'. Modules: $ALL_MODULES"
+        if [[ " $ALL_MODULES $OPTIN_MODULES " != *" $m "* ]]; then
+            err "Unknown module '$m'. Modules: $ALL_MODULES $OPTIN_MODULES"
             exit 1
         fi
     done
@@ -1800,9 +2288,25 @@ main() {
         fi
     fi
 
+    # Ask by default on a terminal; --auto, scripts, --dry-run and --only/--skip runs don't ask
+    if [[ -z $INTERACTIVE ]]; then
+        INTERACTIVE=0
+        if [[ $MODE == apply && -t 0 && -t 1 ]] && ((!DRY_RUN)) && [[ -z $ONLY$SKIP$FORCED_PROFILE$FORCED_ROLE ]]; then
+            INTERACTIVE=1
+        fi
+    fi
+    if ((INTERACTIVE)) && [[ $MODE == apply ]]; then
+        if [[ ! -t 0 ]]; then
+            err "--interactive needs a terminal. Use --auto to apply without asking."
+            exit 1
+        fi
+        ask_setup || exit 0
+    fi
+
     echo "Supertune $VERSION"
     log "Machine: $(describe)"
     log "Profile: $PROFILE ($PROFILE_REASON)"
+    ((SERVERISH)) && log "Role: $(role_label "$ROLE")"
     ((DRY_RUN)) && warn "Dry run: nothing will be changed."
 
     if [[ $MODE == undo ]]; then
@@ -1810,8 +2314,15 @@ main() {
         summary
         exit 0
     fi
+    if [[ $MODE == undo_amd ]]; then
+        do_undo_amd
+        summary
+        exit 0
+    fi
 
-    for m in $ALL_MODULES; do
+    for m in $ALL_MODULES $OPTIN_MODULES; do
+        # Opt-in modules never run unless named
+        [[ " $OPTIN_MODULES " == *" $m "* && ",$ONLY," != *",$m,"* ]] && continue
         [[ -n $ONLY && ",$ONLY," != *",$m,"* ]] && continue
         [[ ",$SKIP," == *",$m,"* ]] && continue
         modules+="$m "

@@ -28,7 +28,8 @@ You can also skip `install.sh` and run `./toolkit.sh` straight from the folder. 
 toolkit                       # interactive menu
 toolkit media                 # YouTube video / playlist downloader
 toolkit optimize status       # full system & tuning status report
-toolkit optimize supertune    # adaptive low-latency tuning
+toolkit optimize autosupertune # adaptive low-latency tuning, no questions
+toolkit optimize supertune    # same, but asks the machine type and each tweak
 toolkit security all          # full security audit
 toolkit help                  # every command
 ```

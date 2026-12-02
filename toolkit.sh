@@ -82,30 +82,26 @@ menu_optimization() {
         show_banner
         ui_title "System Optimization"
         ui_option s "Full System Status" "hardware info & every tweak, changes nothing"
-        ui_option 1 "Full Supertune" "Network, VM & CPU low-latency tuning" root
-        ui_option 2 "TCP & BBR Tune" "Network buffer & congestion tuning" root
+        ui_option 1 "Auto Supertune" "detects the machine and applies everything that fits" root
+        ui_option 2 "Supertune" "asks the machine type, then each tweak: zram, BBR, CPU..." root
         ui_option 3 "Install SCX Schedulers & Loader" "sched_ext" root
         ui_option 4 "Run SCX P2DQ Scheduler" "low-latency gaming/server scheduler" root
         ui_option 5 "Setup 2MB Hugepages" "JVM/Minecraft optimization" root
         ui_option 6 "Install Psycachy Kernel" "Debian/Ubuntu only" root
-        ui_option 7 "Undo Supertune" "revert tuning to system defaults" root
-        ui_option 8 "ZRAM & Memory Optimizer" "ZSTD compressed swap & MGLRU" root
-        ui_option 9 "AMD Gaming & Low-Latency" "Ryzen & Radeon desktop clock/C-state locks" root
+        ui_option 7 "Undo Supertune" "revert tuning (and AMD gaming mode) to system defaults" root
         ui_back 0 "Back to Main Menu"
         echo ""
-        ui_read_choice "Select an option [0-9, s]: " opt_choice || return 0
+        ui_read_choice "Select an option [0-7, s]: " opt_choice || return 0
 
         case $opt_choice in
             s|S) execute_script "$OPT_DIR/status.sh" false true ;;
-            1) execute_script "$OPT_DIR/supertune.sh" true true ;;
-            2) execute_script "$OPT_DIR/tcptune.sh" true true ;;
+            1) execute_script "$OPT_DIR/autosupertune.sh" true true ;;
+            2) execute_script "$OPT_DIR/supertune.sh" true true --interactive ;;
             3) execute_script "$OPT_DIR/installscx.sh" true true ;;
             4) execute_script "$OPT_DIR/run_p2dq.sh" true true ;;
             5) execute_script "$OPT_DIR/setup-hugepages.sh" true true ;;
             6) execute_script "$OPT_DIR/install_psycachy.sh" true true ;;
             7) execute_script "$OPT_DIR/undosupertune.sh" true true ;;
-            8) execute_script "$OPT_DIR/ramtune.sh" true true ;;
-            9) execute_script "$OPT_DIR/amd_gaming_tune.sh" true true ;;
             0|q|Q) break ;;
             *) ui_invalid "$opt_choice" ;;
         esac
@@ -166,7 +162,7 @@ main_menu() {
         show_banner
         ui_title "Select a Category:" ""
         ui_option 1 "Media Downloader" "YouTube videos & playlists with yt-dlp"
-        ui_option 2 "System Optimization" "Status, Supertune, TCP, SCX, Hugepages"
+        ui_option 2 "System Optimization" "Status, Supertune, SCX, Hugepages"
         ui_option 3 "Security & Auditing" "Malware, Network, SUID, NPM audits"
         ui_option 4 "Pterodactyl Tools ${YELLOW}[legacy]${NC}" "Wings prep & debugger · Calagopus coming soon"
         ui_option 5 "Visit kotsasmin.net" "Open the creator's website"
@@ -205,10 +201,9 @@ show_help() {
     echo ""
     echo -e "${BOLD}Optimization actions:${NC}"
     echo "  status       - Full system status: hardware info and every tweak (--bufferbloat for a lag test)"
-    echo "  supertune    - Full low-latency system tuning (Network, VM, CPU, ZRAM)"
-    echo "  tcptune      - TCP & BBR network buffer tuning only"
-    echo "  ramtune      - Setup ZRAM with ZSTD compression & MGLRU memory tuning"
-    echo "  amd          - AMD Ryzen & Radeon gaming / low-latency tuning"
+    echo "  autosupertune - Detect the machine and apply all fitting tuning without asking"
+    echo "  supertune    - Ask the machine type and each tweak (ZRAM, BBR, CPU, network...)"
+    echo "  amd          - AMD gaming / low-latency mode (also offered inside supertune, asks first)"
     echo "  scx          - Install SCX schedulers & loader"
     echo "  p2dq         - Run SCX P2DQ scheduler in screen session"
     echo "  hugepages    - Pre-allocate 2MB huge pages"
@@ -247,7 +242,9 @@ case "$COMMAND" in
         shift || true
         case "$ACTION" in
             status) execute_script "$OPT_DIR/status.sh" false false "$@" ;;
+            autosupertune|auto) execute_script "$OPT_DIR/autosupertune.sh" true false "$@" ;;
             supertune) execute_script "$OPT_DIR/supertune.sh" true false "$@" ;;
+            # Old names, kept so existing scripts keep working (both are parts of supertune now)
             tcptune) execute_script "$OPT_DIR/tcptune.sh" true false "$@" ;;
             ramtune|zram) execute_script "$OPT_DIR/ramtune.sh" true false "$@" ;;
             scx) execute_script "$OPT_DIR/installscx.sh" true false "$@" ;;
@@ -258,7 +255,7 @@ case "$COMMAND" in
             amd|amdtune) execute_script "$OPT_DIR/amd_gaming_tune.sh" true false "$@" ;;
             *)
                 msg_err "Unknown optimization action: '$ACTION'"
-                echo "Available actions: status, supertune, tcptune, ramtune, amd, scx, p2dq, hugepages, psycachy, undo"
+                echo "Available actions: status, autosupertune, supertune, amd, scx, p2dq, hugepages, psycachy, undo"
                 exit 1
                 ;;
         esac
