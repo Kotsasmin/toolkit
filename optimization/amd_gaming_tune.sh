@@ -80,8 +80,8 @@ if [[ $IS_LAPTOP -eq 1 && $FORCE -eq 0 ]]; then
     warn "LAPTOP DETECTED: This script disables power savings and locks clocks."
     warn "Running this on battery will rapidly drain power and generate high heat."
     echo -n "Are you sure you want to proceed on this laptop? [y/N]: "
-    read -r resp
-    if [[ ! "$resp" =~ ^[yY](es)?$ ]]; then
+    read -rn1 resp; echo ""
+    if [[ ! "$resp" =~ ^[yY]$ ]]; then
         err "Aborted by user."
         exit 1
     fi

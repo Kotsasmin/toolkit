@@ -73,17 +73,12 @@ fi
 mkdir -p "$output_dir" || fail "Cannot create $output_dir"
 output_dir="$(cd "$output_dir" && pwd)"
 
-user_agent="Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"
+# Let yt-dlp pick the YouTube clients and user agent itself. Forcing the android/ios
+# clients now only returns YouTube's 360p fallback stream, so "max quality" was 360p.
+yt_args=(--restrict-filenames)
 if [ -f "user_agent.txt" ]; then
-    user_agent=$(xargs < user_agent.txt)
+    yt_args+=(--user-agent "$(xargs < user_agent.txt)")
 fi
-
-# Use android/ios clients to avoid HTTP 403 Forbidden PO token blocks.
-yt_args=(
-    --user-agent "$user_agent"
-    --extractor-args "youtube:player_client=android,ios,web"
-    --restrict-filenames
-)
 if [ -f "cookies.txt" ]; then
     yt_args+=(--cookies "cookies.txt")
 fi
@@ -143,7 +138,7 @@ download_discord() {
     temp_file="$output_dir/.temp_video_${timestamp}.mp4"
     output_file="$output_dir/discord_video_${timestamp}.mp4"
 
-    yt-dlp "${yt_args[@]}" --no-playlist -f "bestvideo[height<=480]+bestaudio/best[height<=480]" \
+    yt-dlp "${yt_args[@]}" --no-playlist -S "res:480" -f "bv*+ba/b" \
         --merge-output-format mp4 --no-add-metadata -o "$temp_file" "$url" || return 1
     [ -f "$temp_file" ] || return 1
 
@@ -214,14 +209,18 @@ download() {
             ;;
         2)
             msg_info "Downloading video (max quality)..."
-            yt-dlp "${yt_args[@]}" "${out_args[@]}" -f "bestvideo+bestaudio/best" \
+            yt-dlp "${yt_args[@]}" "${out_args[@]}" -f "bv*+ba/b" \
                 --merge-output-format mp4 --add-metadata --embed-thumbnail "$url"
             ;;
         4)
             msg_info "Downloading video (1080p max, H.264/MP4)..."
+            # -S "res:1080" compares the smaller side, so vertical Shorts (1080x1920) count
+            # as 1080p. A [height<=1080] filter would drop them to 608x1080.
+            # H.264 needs more bits than VP9/AV1 for the same picture, so at the same
+            # resolution this file can be bigger than the max-quality one.
             yt-dlp "${yt_args[@]}" "${out_args[@]}" \
-                -S "res:1080,vcodec:h264,ext:mp4:m4a" \
-                -f "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080][vcodec^=avc1]+bestaudio/best[height<=1080][vcodec^=avc1]/best[height<=1080]/best" \
+                -S "res:1080,vcodec:h264,acodec:aac" \
+                -f "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/bv*[vcodec^=avc1]+ba/b[vcodec^=avc1]/bv*+ba/b" \
                 --merge-output-format mp4 --add-metadata --embed-thumbnail "$url"
             ;;
     esac || { msg_err "Download failed (see the yt-dlp output above)."; return 1; }

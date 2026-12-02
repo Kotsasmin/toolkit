@@ -54,11 +54,36 @@ ui_back() {
     echo -e "  ${BLUE}$1)${NC} $2"
 }
 
-# ui_read_choice "Prompt" VAR: reads a menu choice with spaces and a stray \r removed.
+# ui_read_key VAR: reads one keypress into VAR without waiting for Enter.
+# Enter, spaces and arrow/escape sequences are skipped. When input is not a terminal
+# (piped or scripted) it reads a whole line instead, so "echo 2 | toolkit" still works.
+ui_read_key() {
+    local _key="" _rest=""
+    if [ ! -t 0 ]; then
+        read -r _key || return 1
+        _key="${_key//[[:space:]]/}"
+        printf -v "$1" '%s' "$_key"
+        return 0
+    fi
+    while true; do
+        IFS= read -rsn1 _key || return 1
+        if [ "$_key" = $'\e' ]; then
+            # Swallow the rest of an arrow/function key sequence.
+            read -rsn5 -t 0.05 _rest || true
+            continue
+        fi
+        [[ -z "$_key" || "$_key" =~ [[:space:]] ]] && continue
+        break
+    done
+    printf -v "$1" '%s' "$_key"
+}
+
+# ui_read_choice "Prompt" VAR: one-key menu choice, no Enter needed.
 ui_read_choice() {
     local _input=""
-    read -rp "$1" _input || return 1
-    _input="${_input//[[:space:]]/}"
+    printf '%b' "$1"
+    ui_read_key _input || { echo ""; return 1; }
+    [ -t 0 ] && echo "$_input"
     printf -v "$2" '%s' "$_input"
 }
 
@@ -80,7 +105,14 @@ ui_pause() {
 # ui_confirm "Question": yes/no question, default no.
 ui_confirm() {
     local answer=""
-    read -rp "$1 [y/N]: " answer || return 1
+    printf '%s [y/N]: ' "$1"
+    if [ -t 0 ]; then
+        # Single key; Enter (or anything but y) means no.
+        IFS= read -rsn1 answer || { echo ""; return 1; }
+        [[ "$answer" =~ ^[Yy]$ ]] && echo "y" || echo "n"
+    else
+        read -r answer || return 1
+    fi
     [[ "$answer" =~ ^[Yy] ]]
 }
 

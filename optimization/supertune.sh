@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# supertune - adaptive low-latency tuning for desktops, laptops, servers, VMs and containers.
+# supertune - adaptive low-latency tuning for desktops, laptops, servers, VMs, containers and Raspberry Pis.
 #
 # It detects what kind of machine it runs on and only applies tuning that helps there.
 # Original values are saved before anything changes, so --undo puts them back.
 # Settings you already made in your own /etc/sysctl.d files are never overridden.
+# On a Raspberry Pi it never touches config.txt, cmdline.txt, firmware, overclock or voltage.
 
 VERSION="2.0.0"
 
@@ -21,7 +22,7 @@ Usage: supertune.sh [options]
   --status, -s        show the detected profile and the current tuning state
   --report            machine-readable state of every tweak (used by status.sh, changes nothing)
   --undo, -r          restore the saved original values and remove supertune's files
-  --profile NAME      force a profile: desktop, laptop, server, vm, hypervisor, container
+  --profile NAME      force a profile: desktop, laptop, server, vm, hypervisor, container, pi
   --only LIST         run only these modules (comma separated)
   --skip LIST         run every module except these
 
@@ -35,7 +36,7 @@ STATE_FILE=$STATE_DIR/original.state
 NET_HOOK=$CONF_DIR/net-hook
 ZRAM_HELPER=$CONF_DIR/zram-setup
 ALL_MODULES="memory disk cpu irq network limits system"
-PROFILES="desktop laptop server vm hypervisor container"
+PROFILES="desktop laptop server vm hypervisor container pi"
 
 # Files written by older supertune/tcptune versions. They are removed on every run because
 # some of them hurt: a 1520-packet initcwnd, realtime priority for every user, bfq on VM disks.
@@ -442,6 +443,35 @@ is_laptop() {
     return 1
 }
 
+# Raspberry Pi: every model (1, 2, 3, 4, 400, 5, 500, Zero, Zero 2, Compute Modules) names itself in the device tree.
+pi_model() {
+    local f m
+    for f in /proc/device-tree/model /sys/firmware/devicetree/base/model; do
+        [[ -r $f ]] || continue
+        m=$(tr -d '\0' <"$f" 2>/dev/null)
+        [[ $m == *"Raspberry Pi"* ]] && { printf '%s' "$m"; return 0; }
+    done
+    return 1
+}
+
+# Pi firmware throttle flags. Non-zero means under-voltage, frequency capping or
+# overheating now or since boot. Prints nothing when it can't be read.
+pi_throttled() {
+    local v="" f
+    # Pi 1-4: soc/soc:firmware, Pi 5: soc@107c000000/soc@107c000000:firmware
+    for f in /sys/devices/platform/soc*/soc*:firmware/get_throttled; do
+        [[ -r $f ]] || continue
+        v=$(cat "$f" 2>/dev/null)
+        [[ $v =~ ^[0-9a-fA-F]+$ ]] && v="0x$v" && break
+        v=""
+    done
+    if [[ -z $v ]] && command -v vcgencmd >/dev/null 2>&1; then
+        v=$(vcgencmd get_throttled 2>/dev/null)
+        v=${v#*=}
+    fi
+    [[ $v =~ ^0x[0-9a-fA-F]+$ ]] && printf '%s' "$v"
+}
+
 has_gui() {
     local s
     [[ -e /etc/systemd/system/display-manager.service ]] && return 0
@@ -495,6 +525,9 @@ detect() {
     [[ -d /etc/pterodactyl ]] || unit_exists wings.service && HAS_WINGS=1
     HAS_ZFS=0
     [[ -d /sys/module/zfs ]] && HAS_ZFS=1
+    PI_MODEL=$(pi_model) || PI_MODEL=""
+    IS_PI=0
+    [[ -n $PI_MODEL ]] && IS_PI=1
 
     if [[ -n $CONTAINER ]]; then
         PROFILE=container PROFILE_REASON="running inside a $CONTAINER container"
@@ -502,6 +535,13 @@ detect() {
         PROFILE=hypervisor PROFILE_REASON="Proxmox VE host"
     elif [[ $VIRT != none ]]; then
         PROFILE=vm PROFILE_REASON="virtual machine ($VIRT)"
+    elif ((IS_PI)); then
+        # Checked before the laptop test: UPS/battery HATs report a battery
+        if has_gui; then
+            PROFILE=pi PROFILE_REASON="$PI_MODEL with a graphical session"
+        else
+            PROFILE=pi PROFILE_REASON="$PI_MODEL, headless"
+        fi
     elif is_laptop; then
         PROFILE=laptop PROFILE_REASON="battery or laptop chassis detected"
     elif has_gui; then
@@ -519,8 +559,12 @@ detect() {
     DESKTOPISH=0
     case $PROFILE in
     desktop | laptop) DESKTOPISH=1 ;;
+    pi) if has_gui; then DESKTOPISH=1; else SERVERISH=1; fi ;;
     *) SERVERISH=1 ;;
     esac
+    # zstd is too slow for the single-core Pi 1 / Zero, lz4 keeps them responsive
+    ZRAM_ALGOS="zstd lz4 lzo-rle lzo"
+    [[ $PROFILE == pi ]] && ((CPUS < 4)) && ZRAM_ALGOS="lz4 lzo-rle zstd lzo"
 
     load_admin_sysctls
 }
@@ -534,6 +578,7 @@ describe() {
     else
         where="bare metal"
     fi
+    ((IS_PI)) && where="$PI_MODEL"
     printf '%s, %s, %s CPUs, %s GB RAM' "$where" "$CPU_VENDOR" "$CPUS" "$RAM_GB"
     ((NUMA_NODES > 1)) && printf ', %s NUMA nodes' "$NUMA_NODES"
     ((HAS_ZFS)) && printf ', ZFS'
@@ -612,6 +657,10 @@ zram_foreign() {
     for u in zramswap.service zram-config.service zram-swap.service systemd-swap.service zram-init.service; do
         [[ $(systemctl is-enabled "$u" 2>/dev/null) == enabled ]] && return 0
     done
+    # Raspberry Pi OS sets up zram itself with rpi-swap
+    [[ -e /etc/rpi/swap.conf || -d /etc/rpi/swap.conf.d ]] && zram_swap_active && return 0
+    # A zram swap that is active but was not created by supertune belongs to something else
+    zram_swap_active && [[ ! -f /etc/systemd/system/supertune-zram.service ]] && ! grep -q '^zram|' "$STATE_FILE" 2>/dev/null && return 0
     return 1
 }
 
@@ -670,7 +719,7 @@ setup_zram() {
     fi
     if [[ -e $dev/comp_algorithm ]]; then
         algo=lzo-rle
-        for a in zstd lz4 lzo-rle lzo; do
+        for a in $ZRAM_ALGOS; do
             if grep -qw -- "$a" $dev/comp_algorithm; then
                 algo=$a
                 break
@@ -777,7 +826,12 @@ mod_memory() {
     set_sysctl vm.watermark_scale_factor 125
 
     # Fixed writeback sizes instead of % of RAM, so big-RAM machines don't stall on huge flushes
-    if ((RAM_KB < 8 * 1048576)); then
+    if [[ $PROFILE == pi ]] && ((RAM_KB < 2 * 1048576)); then
+        # SD cards are slow, a big dirty cache freezes the whole Pi while it flushes
+        dbytes=33554432 dbg=8388608
+    elif [[ $PROFILE == pi ]]; then
+        dbytes=67108864 dbg=16777216
+    elif ((RAM_KB < 8 * 1048576)); then
         dbytes=134217728 dbg=33554432
     elif ((RAM_KB < 32 * 1048576)); then
         dbytes=268435456 dbg=67108864
@@ -897,7 +951,7 @@ mod_disk() {
     fi
     local hdd=mq-deadline name kind want avail used_bfq=0 rules
     # bfq keeps desktops responsive on spinning disks; servers and ZFS want mq-deadline throughput
-    ((DESKTOPISH && !HAS_ZFS)) && hdd=bfq
+    ((DESKTOPISH && !HAS_ZFS)) && [[ $PROFILE != pi ]] && hdd=bfq
 
     for name in $(real_disks); do
         kind=$(disk_kind "$name")
@@ -972,6 +1026,27 @@ mod_cpu() {
         info "laptop: CPU power management left to the system for battery life and thermals"
         return
     fi
+    if [[ $PROFILE == pi ]]; then
+        # Only the governor, never clocks or voltage. The firmware still throttles on heat
+        # and low voltage. Single-core boards and boards that already saw under-voltage
+        # or throttling keep the distro's governor.
+        local thr
+        thr=$(pi_throttled)
+        if ((!IS_PI)); then
+            info "pi profile on a non-Pi board: CPU left alone"
+            return
+        elif ((CPUS < 4)); then
+            info "$PI_MODEL: CPU governor left to the system (single/dual core board)"
+            return
+        elif [[ -z $thr ]]; then
+            info "$PI_MODEL: can't read the firmware throttle state - CPU governor left alone"
+            return
+        elif ((thr != 0)); then
+            info "$PI_MODEL: CPU governor left alone (throttle flags $thr)"
+            note "This Pi reported under-voltage or throttling ($thr). Use the official power supply and a heatsink/fan, then run supertune again."
+            return
+        fi
+    fi
 
     if has_systemd && systemctl is-active -q power-profiles-daemon 2>/dev/null && command -v powerprofilesctl >/dev/null 2>&1; then
         cur=$(powerprofilesctl get 2>/dev/null)
@@ -1012,6 +1087,7 @@ SUBSYSTEM=="cpu", ACTION=="add", TEST=="cpufreq/scaling_governor", ATTR{cpufreq/
     else
         skip "CPU governor: 'performance' not offered by this driver"
     fi
+    [[ $PROFILE == pi ]] && return
     set_sysfs /sys/devices/system/cpu/cpufreq/boost 1 "CPU boost"
     set_sysfs /sys/devices/system/cpu/intel_pstate/no_turbo 0 "Intel turbo"
 }
@@ -1293,7 +1369,11 @@ mod_network() {
     if ((SERVERISH)) && [[ $PROFILE != container ]] && { [[ -d /sys/module/nf_conntrack ]] || ((HAS_DOCKER || HAS_WINGS)); }; then
         if load_module nf_conntrack; then
             ct=$((RAM_GB * 65536))
-            ((ct < 262144)) && ct=262144
+            if [[ $PROFILE == pi ]]; then
+                ((ct < 65536)) && ct=65536
+            else
+                ((ct < 262144)) && ct=262144
+            fi
             ((ct > 2097152)) && ct=2097152
             hash=$((ct / 4))
             set_sysctl net.netfilter.nf_conntrack_max "$ct" raise
@@ -1423,9 +1503,12 @@ mod_system() {
     fi
     if ((SERVERISH)); then
         if ! grep -rqsE '^[[:space:]]*SystemMaxUse=' /etc/systemd/journald.conf /etc/systemd/journald.conf.d/ --exclude=99-supertune.conf; then
+            local jmax=1G
+            # Small SD cards: keep the journal small and the writes few
+            [[ $PROFILE == pi ]] && jmax=200M
             write_file /etc/systemd/journald.conf.d/99-supertune.conf "# Managed by supertune (system)
 [Journal]
-SystemMaxUse=1G"
+SystemMaxUse=$jmax"
             ((WROTE)) && systemctl restart systemd-journald >/dev/null 2>&1
         fi
         # Keep SSH alive when memory runs out, so the machine stays reachable
@@ -1444,6 +1527,9 @@ OOMScoreAdjust=-900"
         done
     fi
 
+    if ((IS_PI)) && [[ -e /etc/dphys-swapfile ]] && systemctl is-enabled -q dphys-swapfile 2>/dev/null && zram_swap_active; then
+        note "dphys-swapfile swaps to the SD card. zram is used first; 'sudo systemctl disable --now dphys-swapfile' saves SD card wear."
+    fi
     if [[ $PROFILE == desktop && $CPU_VENDOR == AMD ]] && grep -qs 0x1002 /sys/class/drm/card*/device/vendor; then
         note "Ryzen + Radeon desktop: amd_gaming_tune.sh adds GPU clock and C-state tuning (opt-in, more heat and power)."
     fi

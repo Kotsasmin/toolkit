@@ -38,7 +38,7 @@ toolkit help                  # every command
 | Folder | What it does |
 | --- | --- |
 | [`media/`](media/) | Downloads YouTube videos and playlists as MP3 or MP4, including a <10MB Discord mode. |
-| [`optimization/`](optimization/) | Supertune (adaptive tuning for desktops, laptops, servers, VMs), ZRAM, TCP/BBR, SCX schedulers, hugepages, AMD tuning, and a status report of every tweak. |
+| [`optimization/`](optimization/) | Supertune (adaptive tuning for desktops, laptops, servers, VMs, Raspberry Pis), ZRAM, TCP/BBR, SCX schedulers, hugepages, AMD tuning, and a status report of every tweak. |
 | [`security/`](security/) | Audits for malware/cryptominers, network listeners, SUID/cron persistence and npm vulnerabilities. |
 | [`ptero/`](ptero/) | Pterodactyl Wings prep and debugging (legacy, Calagopus support coming soon). |
 | `lib/ui.sh` | The shared look (banner, menus, colours) used by every menu. |
